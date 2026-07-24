@@ -1,0 +1,1319 @@
+# 漫画阅读器 V1.1 - 完整源代码
+
+## 项目信息
+- **平台**: macOS 14+ (SwiftUI)
+- **构建工具**: Swift Package Manager (swift-tools-version:5.9)
+- **问题**: 
+  1. 键盘方向键不响应（已尝试 NSEvent.addLocalMonitorForEvents、NSViewRepresentable 等多种方案，均无效）
+  2. 阅读进度不记忆（每次打开都是第一页）
+
+---
+
+## 文件 1: Package.swift
+
+```swift
+// swift-tools-version:5.9
+import PackageDescription
+
+let package = Package(
+    name: "漫画阅读器",
+    platforms: [
+        .macOS(.v14)
+    ],
+    products: [
+        .executable(name: "漫画阅读器", targets: ["漫画阅读器"])
+    ],
+    targets: [
+        .executableTarget(
+            name: "漫画阅读器",
+            path: "漫画阅读器"
+        )
+    ]
+)
+```
+
+---
+
+## 文件 2: 漫画阅读器App.swift
+
+```swift
+import SwiftUI
+
+@main
+struct 漫画阅读器App: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .frame(minWidth: 400, minHeight: 300)
+        }
+    }
+}
+```
+
+---
+
+## 文件 3: ContentView.swift
+
+```swift
+import SwiftUI
+import UniformTypeIdentifiers
+import AppKit
+
+struct ContentView: View {
+    @ObservedObject private var mangaManager = MangaManager.shared
+    
+    var body: some View {
+        Group {
+            if mangaManager.selectedManga == nil {
+                MangaLibraryView(mangaManager: mangaManager)
+            } else {
+                MangaReaderView(mangaManager: mangaManager)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            handleDrop(providers: providers)
+        }
+    }
+    
+    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        var urls: [URL] = []
+        let group = DispatchGroup()
+        
+        for provider in providers {
+            group.enter()
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, error in
+                defer { group.leave() }
+                guard let data = item as? Data,
+                      let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
+                urls.append(url)
+            }
+        }
+        
+        group.notify(queue: .main) {
+            for url in urls {
+                mangaManager.addManga(from: url)
+            }
+        }
+        return true
+    }
+}
+```
+
+---
+
+## 文件 4: Manga.swift
+
+```swift
+import Foundation
+import SwiftUI
+
+enum ReadingMode: String, Codable {
+    case vertical
+    case horizontalLeftToRight
+    case horizontalRightToLeft
+    
+    var description: String {
+        switch self {
+        case .vertical: return "条漫"
+        case .horizontalLeftToRight: return "翻页←左"
+        case .horizontalRightToLeft: return "翻页→右"
+        }
+    }
+    
+    var isVertical: Bool {
+        return self == .vertical
+    }
+}
+
+struct Manga: Identifiable, Codable {
+    let id: UUID
+    var title: String
+    var filePath: URL
+    var coverImage: Data?
+    var lastReadPage: Int
+    var lastReadDate: Date
+    var totalPages: Int
+    var readingMode: ReadingMode
+    var isFavorite: Bool
+    
+    var isFileMissing: Bool {
+        return !FileManager.default.fileExists(atPath: filePath.path)
+    }
+    
+    init(title: String, filePath: URL, coverImage: Data? = nil, totalPages: Int = 0, readingMode: ReadingMode = .vertical, isFavorite: Bool = false) {
+        self.id = UUID()
+        self.title = title
+        self.filePath = filePath
+        self.coverImage = coverImage
+        self.lastReadPage = 0
+        self.lastReadDate = Date()
+        self.totalPages = totalPages
+        self.readingMode = readingMode
+        self.isFavorite = isFavorite
+    }
+    
+    enum CodingKeys: String, CodingKey {
+        case id, title, filePath, coverImage, lastReadPage, lastReadDate, totalPages, readingMode, isFavorite
+    }
+}
+
+enum MangaFileType {
+    case cbz
+    case zip
+    case cbr
+    case rar
+    case pdf
+    case folder
+    
+    var description: String {
+        switch self {
+        case .cbz: return "CBZ"
+        case .zip: return "ZIP"
+        case .cbr: return "CBR"
+        case .rar: return "RAR"
+        case .pdf: return "PDF"
+        case .folder: return "文件夹"
+        }
+    }
+}
+```
+
+---
+
+## 文件 5: MangaManager.swift
+
+```swift
+import Foundation
+import SwiftUI
+import PDFKit
+import AppKit
+
+class MangaManager: ObservableObject {
+    static let shared = MangaManager()
+    
+    @Published var mangaList: [Manga] = []
+    @Published var selectedManga: Manga?
+    @Published var currentImageURLs: [URL] = []
+    @Published var currentPage: Int = 0
+    @Published var readingMode: ReadingMode = .vertical
+    @Published var showPageIndicator: Bool = false
+    
+    var isVerticalMode: Bool {
+        return readingMode == .vertical
+    }
+    
+    var isRightToLeft: Bool {
+        return readingMode == .horizontalRightToLeft
+    }
+    
+    private let saveKey = "SavedMangaList"
+    private var pageIndicatorTimer: Timer?
+    
+    init() {
+        loadMangaList()
+    }
+    
+    // MARK: - Manga Management
+    
+    func addManga(from url: URL) {
+        let isDuplicate = mangaList.contains { existing in
+            existing.filePath.standardizedFileURL.path == url.standardizedFileURL.path
+        }
+        guard !isDuplicate else { return }
+        
+        var coverImage: Data?
+        var totalPages: Int = 0
+        let isDirectory = isDirectoryURL(url)
+        
+        if isDirectory {
+            let imageFiles = getSortedImages(in: url)
+            totalPages = imageFiles.count
+            if let first = imageFiles.first {
+                coverImage = loadThumbData(from: first)
+            }
+        } else {
+            guard let fileType = getFileType(url) else { return }
+            if fileType == .pdf {
+                totalPages = getPDFPageCount(url: url)
+                coverImage = getPDFCover(url: url)
+            } else {
+                guard let tempDir = unpackArchive(from: url, type: fileType) else { return }
+                let imageFiles = getSortedImages(in: tempDir)
+                totalPages = imageFiles.count
+                if let first = imageFiles.first {
+                    coverImage = loadThumbData(from: first)
+                }
+            }
+        }
+        
+        let manga = Manga(
+            title: url.deletingPathExtension().lastPathComponent,
+            filePath: url,
+            coverImage: coverImage,
+            totalPages: totalPages
+        )
+        
+        DispatchQueue.main.async {
+            self.mangaList.append(manga)
+            self.saveMangaList()
+        }
+    }
+    
+    func openManga(_ manga: Manga) {
+        selectedManga = manga
+        currentPage = manga.lastReadPage
+        readingMode = manga.readingMode
+        loadURLs(for: manga)
+    }
+    
+    func closeManga() {
+        if let manga = selectedManga, var updatedManga = mangaList.first(where: { $0.id == manga.id }) {
+            updatedManga.lastReadPage = currentPage
+            updatedManga.lastReadDate = Date()
+            updatedManga.readingMode = readingMode
+            if let index = mangaList.firstIndex(where: { $0.id == manga.id }) {
+                mangaList[index] = updatedManga
+                saveMangaList()
+            }
+        }
+        selectedManga = nil
+        currentImageURLs = []
+        currentPage = 0
+    }
+    
+    func removeManga(_ manga: Manga) {
+        mangaList.removeAll { $0.id == manga.id }
+        saveMangaList()
+    }
+    
+    func toggleFavorite(_ manga: Manga) {
+        if let index = mangaList.firstIndex(where: { $0.id == manga.id }) {
+            mangaList[index].isFavorite.toggle()
+            saveMangaList()
+        }
+    }
+    
+    func deleteManga(_ manga: Manga) -> Bool {
+        var success = true
+        
+        if FileManager.default.fileExists(atPath: manga.filePath.path) {
+            do {
+                var trashedURL: NSURL?
+                try FileManager.default.trashItem(at: manga.filePath, resultingItemURL: &trashedURL)
+            } catch {
+                success = false
+            }
+        }
+        
+        mangaList.removeAll { $0.id == manga.id }
+        saveMangaList()
+        return success
+    }
+    
+    func updateProgress(page: Int) {
+        guard page >= 0, page < currentImageURLs.count else { return }
+        currentPage = page
+        showPageIndicator = true
+        pageIndicatorTimer?.invalidate()
+        pageIndicatorTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.showPageIndicator = false
+            }
+        }
+        if var manga = selectedManga, let index = mangaList.firstIndex(where: { $0.id == manga.id }) {
+            manga.lastReadPage = page
+            manga.lastReadDate = Date()
+            mangaList[index] = manga
+            saveMangaList()
+        }
+    }
+    
+    func setReadingMode(_ mode: ReadingMode) {
+        readingMode = mode
+        if var manga = selectedManga, let index = mangaList.firstIndex(where: { $0.id == manga.id }) {
+            manga.readingMode = mode
+            mangaList[index] = manga
+            saveMangaList()
+        }
+    }
+    
+    func toggleReadingMode() {
+        if readingMode == .vertical {
+            setReadingMode(.horizontalLeftToRight)
+        } else {
+            setReadingMode(.vertical)
+        }
+    }
+    
+    func nextPage() {
+        switch readingMode {
+        case .horizontalLeftToRight:
+            if currentPage < currentImageURLs.count - 1 {
+                updateProgress(page: currentPage + 1)
+            }
+        case .horizontalRightToLeft:
+            if currentPage > 0 {
+                updateProgress(page: currentPage - 1)
+            }
+        case .vertical:
+            break
+        }
+    }
+    
+    func previousPage() {
+        switch readingMode {
+        case .horizontalLeftToRight:
+            if currentPage > 0 {
+                updateProgress(page: currentPage - 1)
+            }
+        case .horizontalRightToLeft:
+            if currentPage < currentImageURLs.count - 1 {
+                updateProgress(page: currentPage + 1)
+            }
+        case .vertical:
+            break
+        }
+    }
+    
+    func scrollUp() {
+        if readingMode == .vertical && currentPage > 0 {
+            updateProgress(page: currentPage - 1)
+        }
+    }
+    
+    func scrollDown() {
+        if readingMode == .vertical && currentPage < currentImageURLs.count - 1 {
+            updateProgress(page: currentPage + 1)
+        }
+    }
+    
+    func loadImage(at index: Int) -> NSImage? {
+        guard index >= 0, index < currentImageURLs.count else { return nil }
+        let url = currentImageURLs[index]
+        return NSImage(contentsOf: url)
+    }
+    
+    // MARK: - Private
+    
+    private func isDirectoryURL(_ url: URL) -> Bool {
+        if url.hasDirectoryPath {
+            return true
+        }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) {
+            return isDir.boolValue
+        }
+        return false
+    }
+    
+    private func loadURLs(for manga: Manga) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var urls: [URL] = []
+            
+            let isDirectory = self.isDirectoryURL(manga.filePath)
+            
+            if isDirectory {
+                urls = self.getSortedImages(in: manga.filePath)
+            } else if let fileType = self.getFileType(manga.filePath) {
+                if fileType == .pdf {
+                    if let doc = PDFDocument(url: manga.filePath) {
+                        for i in 0..<doc.pageCount {
+                            if let page = doc.page(at: i) {
+                                let thumb = page.thumbnail(of: CGSize(width: 1200, height: 1600), for: .mediaBox)
+                                let tmpURL = FileManager.default.temporaryDirectory
+                                    .appendingPathComponent("pdf_\(UUID().uuidString).png")
+                                if let tiff = thumb.tiffRepresentation,
+                                   let rep = NSBitmapImageRep(data: tiff),
+                                   let png = rep.representation(using: .png, properties: [:]) {
+                                    try? png.write(to: tmpURL)
+                                    urls.append(tmpURL)
+                                }
+                            }
+                        }
+                    }
+                } else if let tempDir = self.unpackArchive(from: manga.filePath, type: fileType) {
+                    urls = self.getSortedImages(in: tempDir)
+                }
+            }
+            
+            DispatchQueue.main.async {
+                self.currentImageURLs = urls
+            }
+        }
+    }
+    
+    private func loadThumbData(from url: URL) -> Data? {
+        guard let img = NSImage(contentsOf: url) else { return nil }
+        let thumbSize = NSSize(width: 300, height: 400)
+        img.size = thumbSize
+        guard let tiff = img.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]) else { return nil }
+        return png
+    }
+    
+    private func unpackArchive(from url: URL, type: MangaFileType) -> URL? {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("manga_\(UUID().uuidString)")
+        do {
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        } catch {
+            return nil
+        }
+        
+        switch type {
+        case .cbz, .zip:
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            task.arguments = ["-xk", url.path, tempDir.path]
+            do { try task.run(); task.waitUntilExit() } catch { return nil }
+            guard task.terminationStatus == 0 else { return nil }
+            
+            let innerDirs = (try? FileManager.default.contentsOfDirectory(
+                at: tempDir, includingPropertiesForKeys: nil, options: .skipsHiddenFiles
+            ))?.filter { $0.hasDirectoryPath } ?? []
+            
+            if innerDirs.count == 1 {
+                return innerDirs.first
+            }
+            return tempDir
+            
+        case .cbr, .rar:
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            task.arguments = ["-xk", url.path, tempDir.path]
+            do { try task.run(); task.waitUntilExit() } catch { return nil }
+            guard task.terminationStatus == 0 else { return nil }
+            return tempDir
+            
+        case .pdf, .folder:
+            return nil
+        }
+    }
+    
+    private func getPDFPageCount(url: URL) -> Int {
+        PDFDocument(url: url)?.pageCount ?? 0
+    }
+    
+    private func getPDFCover(url: URL) -> Data? {
+        guard let doc = PDFDocument(url: url),
+              let page = doc.page(at: 0) else { return nil }
+        let thumb = page.thumbnail(of: CGSize(width: 300, height: 400), for: .mediaBox)
+        guard let tiff = thumb.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]) else { return nil }
+        return png
+    }
+    
+    private func getSortedImages(in directory: URL) -> [URL] {
+        guard let contents = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: .skipsHiddenFiles
+        ) else { return [] }
+        
+        let imageExts: Set<String> = ["jpg", "jpeg", "png", "gif", "webp", "tiff", "bmp"]
+        return contents
+            .filter { imageExts.contains($0.pathExtension.lowercased()) }
+            .sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
+    }
+    
+    private func getFileType(_ url: URL) -> MangaFileType? {
+        let ext = url.pathExtension.lowercased()
+        switch ext {
+        case "cbz": return .cbz
+        case "zip": return .zip
+        case "cbr": return .cbr
+        case "rar": return .rar
+        case "pdf": return .pdf
+        default:
+            return nil
+        }
+    }
+    
+    private func loadMangaList() {
+        if let data = UserDefaults.standard.data(forKey: saveKey),
+           let decoded = try? JSONDecoder().decode([Manga].self, from: data) {
+            mangaList = decoded
+        }
+    }
+    
+    private func saveMangaList() {
+        if let encoded = try? JSONEncoder().encode(mangaList) {
+            UserDefaults.standard.set(encoded, forKey: saveKey)
+        }
+    }
+}
+```
+
+---
+
+## 文件 6: MangaLibraryView.swift
+
+```swift
+import SwiftUI
+
+struct MangaLibraryView: View {
+    @ObservedObject var mangaManager: MangaManager
+    @State private var sortByReadingTime = true
+    @State private var showDeleteAlert = false
+    @State private var mangaToDelete: Manga?
+    
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("漫画阅读器")
+                    .font(.largeTitle)
+                    .fontWeight(.bold)
+                    .foregroundColor(.white)
+                
+                Spacer()
+                
+                Picker("排序", selection: $sortByReadingTime) {
+                    Text("按阅读时间").tag(true)
+                    Text("按名称").tag(false)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 200)
+                
+                Button(action: {
+                    NSApp.keyWindow?.toggleFullScreen(nil)
+                }) {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.body)
+                        .foregroundColor(.white)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding()
+            
+            Divider().background(Color.white.opacity(0.2))
+            
+            if mangaManager.mangaList.isEmpty {
+                VStack(spacing: 20) {
+                    Image(systemName: "book.closed")
+                        .font(.system(size: 80))
+                        .foregroundColor(.gray)
+                    
+                    Text("拖拽漫画到这里")
+                        .font(.title2)
+                        .foregroundColor(.gray)
+                    
+                    Text("支持 CBZ、ZIP、CBR、RAR、PDF 和图片文件夹")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: [
+                        GridItem(.adaptive(minimum: 150, maximum: 200), spacing: 20)
+                    ], spacing: 20) {
+                        ForEach(sortedMangaList) { manga in
+                            MangaCardView(manga: manga, mangaManager: mangaManager, onDelete: {
+                                mangaToDelete = manga
+                                showDeleteAlert = true
+                            })
+                        }
+                    }
+                    .padding()
+                }
+            }
+        }
+        .background(Color(red: 0.12, green: 0.12, blue: 0.15))
+        .alert("确认删除", isPresented: $showDeleteAlert) {
+            Button("取消", role: .cancel) { }
+            Button("删除", role: .destructive) {
+                if let manga = mangaToDelete {
+                    _ = mangaManager.deleteManga(manga)
+                }
+            }
+        } message: {
+            if let manga = mangaToDelete {
+                Text("确定要删除「\(manga.title)」吗？\n原文件也会被删除，此操作不可撤销。")
+            }
+        }
+    }
+    
+    private var sortedMangaList: [Manga] {
+        let favorites = mangaManager.mangaList.filter { $0.isFavorite }
+        let nonFavorites = mangaManager.mangaList.filter { !$0.isFavorite }
+        
+        let sortedFavorites: [Manga]
+        let sortedNonFavorites: [Manga]
+        
+        if sortByReadingTime {
+            sortedFavorites = favorites.sorted { $0.lastReadDate > $1.lastReadDate }
+            sortedNonFavorites = nonFavorites.sorted { $0.lastReadDate > $1.lastReadDate }
+        } else {
+            sortedFavorites = favorites.sorted { $0.title < $1.title }
+            sortedNonFavorites = nonFavorites.sorted { $0.title < $1.title }
+        }
+        
+        return sortedFavorites + sortedNonFavorites
+    }
+}
+
+struct MangaCardView: View {
+    let manga: Manga
+    @ObservedObject var mangaManager: MangaManager
+    let onDelete: () -> Void
+    
+    var body: some View {
+        VStack(spacing: 8) {
+            ZStack {
+                if manga.isFileMissing {
+                    Rectangle()
+                        .fill(Color.gray.opacity(0.5))
+                        .frame(height: 200)
+                        .cornerRadius(8)
+                        .overlay(
+                            VStack {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .font(.largeTitle)
+                                    .foregroundColor(.gray)
+                                Text("文件已丢失")
+                                    .font(.caption2)
+                                    .foregroundColor(.gray)
+                                    .lineLimit(1)
+                            }
+                        )
+                } else if let coverData = manga.coverImage, let nsImage = NSImage(data: coverData) {
+                    Image(nsImage: nsImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(height: 200)
+                        .cornerRadius(8)
+                } else {
+                    Rectangle()
+                        .fill(Color.gray.opacity(0.3))
+                        .frame(height: 200)
+                        .cornerRadius(8)
+                        .overlay(
+                            VStack {
+                                Image(systemName: "book.closed")
+                                    .font(.largeTitle)
+                                    .foregroundColor(.gray)
+                                Text(manga.title)
+                                    .font(.caption2)
+                                    .foregroundColor(.gray)
+                                    .lineLimit(1)
+                            }
+                        )
+                }
+                
+                VStack {
+                    HStack {
+                        if manga.isFavorite {
+                            Image(systemName: "heart.fill")
+                                .foregroundColor(.red)
+                                .font(.caption)
+                        }
+                        Spacer()
+                        if manga.lastReadPage > 0 {
+                            Text("\(manga.lastReadPage)/\(manga.totalPages)")
+                                .font(.caption)
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.black.opacity(0.7))
+                                .cornerRadius(4)
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(8)
+            }
+            
+            Text(manga.title)
+                .font(.caption)
+                .foregroundColor(manga.isFileMissing ? .gray : .white)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .frame(height: 30)
+        }
+        .opacity(manga.isFileMissing ? 0.6 : 1.0)
+        .onTapGesture {
+            if !manga.isFileMissing {
+                mangaManager.openManga(manga)
+            }
+        }
+        .contextMenu {
+            if !manga.isFileMissing {
+                Button("打开") {
+                    mangaManager.openManga(manga)
+                }
+            }
+            
+            Divider()
+            
+            Button(action: {
+                mangaManager.toggleFavorite(manga)
+            }) {
+                Text(manga.isFavorite ? "取消收藏" : "收藏")
+            }
+            
+            Divider()
+            
+            Button("从书架移除", role: .destructive) {
+                mangaManager.removeManga(manga)
+            }
+            
+            Button("删除原文件", role: .destructive) {
+                onDelete()
+            }
+        }
+    }
+}
+```
+
+---
+
+## 文件 7: MangaReaderView.swift
+
+```swift
+import SwiftUI
+import AppKit
+
+// MARK: - NSView for keyboard interception
+
+class KeyboardNSView: NSView {
+    var onArrowKey: ((ArrowDirection) -> Void)?
+    
+    enum ArrowDirection {
+        case up, down, left, right
+    }
+    
+    override var acceptsFirstResponder: Bool { true }
+    
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.makeFirstResponder(self)
+    }
+    
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 126: onArrowKey?(.up)
+        case 125: onArrowKey?(.down)
+        case 123: onArrowKey?(.left)
+        case 124: onArrowKey?(.right)
+        default: super.keyDown(with: event)
+        }
+    }
+}
+
+struct KeyboardReaderView: NSViewRepresentable {
+    var onArrowKey: (KeyboardNSView.ArrowDirection) -> Void
+    
+    func makeNSView(context: Context) -> KeyboardNSView {
+        let view = KeyboardNSView()
+        view.onArrowKey = onArrowKey
+        return view
+    }
+    
+    func updateNSView(_ nsView: KeyboardNSView, context: Context) {
+        nsView.onArrowKey = onArrowKey
+    }
+}
+
+// MARK: - Main Reader View
+
+struct MangaReaderView: View {
+    @ObservedObject var mangaManager: MangaManager
+    @State private var showControls = false
+    @State private var hideControlsTimer: Timer?
+    @State private var windowSize: CGSize = .zero
+    @State private var scrollProxy: ScrollViewProxy?
+    
+    var body: some View {
+        GeometryReader { geometry in
+            ZStack {
+                Color(nsColor: .controlBackgroundColor).ignoresSafeArea()
+                
+                if mangaManager.currentImageURLs.isEmpty {
+                    VStack {
+                        ProgressView()
+                            .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                        Text("加载中...")
+                            .foregroundColor(.white)
+                            .padding(.top, 10)
+                    }
+                } else {
+                    if mangaManager.isVerticalMode {
+                        verticalReadingView
+                    } else {
+                        horizontalReadingView
+                    }
+                }
+                
+                if showControls {
+                    controlsOverlay
+                }
+                
+                if mangaManager.showPageIndicator && !showControls {
+                    pageIndicatorOverlay
+                }
+                
+                // 键盘拦截层 - 透明覆盖在最上层
+                KeyboardReaderView { direction in
+                    switch direction {
+                    case .up:
+                        if mangaManager.isVerticalMode {
+                            mangaManager.scrollUp()
+                            withAnimation {
+                                scrollProxy?.scrollTo(mangaManager.currentPage, anchor: .top)
+                            }
+                        }
+                    case .down:
+                        if mangaManager.isVerticalMode {
+                            mangaManager.scrollDown()
+                            withAnimation {
+                                scrollProxy?.scrollTo(mangaManager.currentPage, anchor: .top)
+                            }
+                        }
+                    case .left:
+                        if !mangaManager.isVerticalMode {
+                            mangaManager.previousPage()
+                        }
+                    case .right:
+                        if !mangaManager.isVerticalMode {
+                            mangaManager.nextPage()
+                        }
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+            .onAppear {
+                windowSize = geometry.size
+            }
+            .onChange(of: geometry.size) { _, newSize in
+                windowSize = newSize
+            }
+            .onTapGesture(count: 1) {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showControls.toggle()
+                }
+                if showControls {
+                    startHideControlsTimer()
+                }
+            }
+        }
+        .onAppear {
+            startHideControlsTimer()
+        }
+        .onDisappear {
+            hideControlsTimer?.invalidate()
+        }
+    }
+    
+    // MARK: - Vertical Reading
+    
+    private var verticalReadingView: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 4) {
+                    ForEach(0..<mangaManager.currentImageURLs.count, id: \.self) { index in
+                        MangaImageLoader(url: mangaManager.currentImageURLs[index], maxWidth: windowSize.width * 0.95)
+                            .id(index)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: ScrollOffsetKey.self,
+                            value: geo.frame(in: .global).minY
+                        )
+                    }
+                )
+            }
+            .background(Color(nsColor: .controlBackgroundColor))
+            .onPreferenceChange(ScrollOffsetKey.self) { value in
+                let pageSize = windowSize.height
+                if pageSize > 0 {
+                    let page = Int((-value / pageSize))
+                    let clampedPage = max(0, min(page, mangaManager.currentImageURLs.count - 1))
+                    if clampedPage != mangaManager.currentPage {
+                        mangaManager.updateProgress(page: clampedPage)
+                    }
+                }
+            }
+            .onAppear {
+                scrollProxy = proxy
+                if mangaManager.currentPage > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                        proxy.scrollTo(mangaManager.currentPage, anchor: .top)
+                    }
+                }
+            }
+        }
+    }
+    
+    // MARK: - Horizontal Reading
+    
+    private var horizontalReadingView: some View {
+        ZStack {
+            if mangaManager.currentPage < mangaManager.currentImageURLs.count {
+                MangaImageLoader(url: mangaManager.currentImageURLs[mangaManager.currentPage], maxWidth: windowSize.width * 0.95)
+            }
+        }
+        .background(Color.black)
+    }
+    
+    // MARK: - Controls Overlay
+    
+    private var controlsOverlay: some View {
+        VStack {
+            topControls
+            Spacer()
+            bottomControlsArea
+        }
+        .background(
+            LinearGradient(
+                gradient: Gradient(colors: [
+                    Color.black.opacity(0.6),
+                    Color.clear,
+                    Color.clear,
+                    Color.black.opacity(0.6)
+                ]),
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
+        .transition(.opacity)
+    }
+    
+    private var topControls: some View {
+        HStack {
+            Button(action: {
+                mangaManager.closeManga()
+            }) {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                    Text("书架")
+                }
+                .font(.body)
+                .foregroundColor(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.white.opacity(0.2))
+                .cornerRadius(8)
+            }
+            .buttonStyle(.plain)
+            
+            Spacer()
+            
+            Text(mangaManager.selectedManga?.title ?? "")
+                .font(.headline)
+                .foregroundColor(.white)
+                .lineLimit(1)
+            
+            Spacer()
+            
+            Button(action: {
+                toggleFullScreen()
+            }) {
+                Image(systemName: NSApp.keyWindow?.styleMask.contains(.fullScreen) ?? false ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.body)
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(0.2))
+                    .cornerRadius(8)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding()
+    }
+    
+    private func toggleFullScreen() {
+        NSApp.keyWindow?.toggleFullScreen(nil)
+    }
+    
+    private var bottomControlsArea: some View {
+        VStack(spacing: 0) {
+            bottomControls
+            
+            GeometryReader { geo in
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onHover { hovering in
+                        if hovering {
+                            showControls = true
+                            hideControlsTimer?.invalidate()
+                        } else {
+                            startHideControlsTimer()
+                        }
+                    }
+            }
+            .frame(height: 60)
+        }
+    }
+    
+    private var bottomControls: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Text("\(mangaManager.currentPage + 1)")
+                    .foregroundColor(.white)
+                    .font(.caption)
+                    .frame(width: 40, alignment: .trailing)
+                
+                Slider(
+                    value: Binding(
+                        get: { Double(mangaManager.currentPage) },
+                        set: { newValue in
+                            let page = Int(newValue)
+                            mangaManager.updateProgress(page: page)
+                            withAnimation {
+                                scrollProxy?.scrollTo(page, anchor: .top)
+                            }
+                        }
+                    ),
+                    in: 0...max(1, Double(mangaManager.currentImageURLs.count - 1)),
+                    step: 1
+                )
+                .accentColor(.white)
+                
+                Text("\(mangaManager.currentImageURLs.count)")
+                    .foregroundColor(.white)
+                    .font(.caption)
+                    .frame(width: 40, alignment: .leading)
+            }
+            
+            HStack(spacing: 16) {
+                ReadingModeMenu(mangaManager: mangaManager)
+                
+                Spacer()
+                
+                if !mangaManager.isVerticalMode {
+                    HStack(spacing: 40) {
+                        Button(action: {
+                            mangaManager.previousPage()
+                        }) {
+                            Image(systemName: "chevron.left")
+                                .font(.title)
+                                .foregroundColor(.white)
+                                .frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(mangaManager.currentPage == 0)
+                        
+                        Button(action: {
+                            mangaManager.nextPage()
+                        }) {
+                            Image(systemName: "chevron.right")
+                                .font(.title)
+                                .foregroundColor(.white)
+                                .frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(mangaManager.currentPage >= mangaManager.currentImageURLs.count - 1)
+                    }
+                } else {
+                    HStack(spacing: 40) {
+                        Button(action: {
+                            mangaManager.scrollUp()
+                            withAnimation {
+                                scrollProxy?.scrollTo(mangaManager.currentPage, anchor: .top)
+                            }
+                        }) {
+                            Image(systemName: "chevron.up")
+                                .font(.title)
+                                .foregroundColor(.white)
+                                .frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(mangaManager.currentPage == 0)
+                        
+                        Button(action: {
+                            mangaManager.scrollDown()
+                            withAnimation {
+                                scrollProxy?.scrollTo(mangaManager.currentPage, anchor: .top)
+                            }
+                        }) {
+                            Image(systemName: "chevron.down")
+                                .font(.title)
+                                .foregroundColor(.white)
+                                .frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(mangaManager.currentPage >= mangaManager.currentImageURLs.count - 1)
+                    }
+                }
+                
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+    }
+    
+    // MARK: - Page Indicator Overlay
+    
+    private var pageIndicatorOverlay: some View {
+        VStack {
+            Spacer()
+            HStack {
+                Spacer()
+                Text("\(mangaManager.currentPage + 1) / \(mangaManager.currentImageURLs.count)")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.7))
+                    .cornerRadius(8)
+                    .padding(.bottom, 20)
+                Spacer()
+            }
+        }
+        .allowsHitTesting(false)
+    }
+    
+    // MARK: - Helpers
+    
+    private func startHideControlsTimer() {
+        hideControlsTimer?.invalidate()
+        hideControlsTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { _ in
+            withAnimation(.easeInOut(duration: 0.3)) {
+                showControls = false
+            }
+        }
+    }
+}
+
+// MARK: - Scroll Offset Preference Key
+
+struct ScrollOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+// MARK: - Reading Mode Menu
+
+struct ReadingModeMenu: View {
+    @ObservedObject var mangaManager: MangaManager
+    
+    var body: some View {
+        Menu {
+            Button(action: {
+                mangaManager.setReadingMode(.vertical)
+            }) {
+                HStack {
+                    Text("条漫（上下）")
+                    if mangaManager.isVerticalMode {
+                        Image(systemName: "checkmark")
+                    }
+                }
+            }
+            
+            Button(action: {
+                mangaManager.setReadingMode(.horizontalLeftToRight)
+            }) {
+                HStack {
+                    Text("翻页（←左）")
+                    if !mangaManager.isVerticalMode && !mangaManager.isRightToLeft {
+                        Image(systemName: "checkmark")
+                    }
+                }
+            }
+            
+            Button(action: {
+                mangaManager.setReadingMode(.horizontalRightToLeft)
+            }) {
+                HStack {
+                    Text("翻页（→右）")
+                    if !mangaManager.isVerticalMode && mangaManager.isRightToLeft {
+                        Image(systemName: "checkmark")
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(mangaManager.isVerticalMode ? "条漫" : (mangaManager.isRightToLeft ? "翻页→右" : "翻页←左"))
+                    .font(.body)
+                    .foregroundColor(.white)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption)
+                    .foregroundColor(.white)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.white.opacity(0.2))
+            .cornerRadius(8)
+        }
+        .buttonStyle(.plain)
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+}
+
+// MARK: - Lazy Image Loader
+
+struct MangaImageLoader: View {
+    let url: URL
+    let maxWidth: CGFloat
+    @State private var image: NSImage?
+    @State private var loadTask: Task<Void, Never>?
+    
+    var body: some View {
+        Group {
+            if let img = image {
+                Image(nsImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: maxWidth)
+            } else {
+                Rectangle()
+                    .fill(Color.gray.opacity(0.2))
+                    .frame(height: 300)
+                    .overlay(ProgressView())
+            }
+        }
+        .onAppear {
+            loadImage()
+        }
+        .onChange(of: url) { _, _ in
+            image = nil
+            loadImage()
+        }
+        .onDisappear {
+            loadTask?.cancel()
+        }
+    }
+    
+    private func loadImage() {
+        loadTask?.cancel()
+        loadTask = Task {
+            if let loaded = NSImage(contentsOf: url) {
+                if !Task.isCancelled {
+                    await MainActor.run {
+                        self.image = loaded
+                    }
+                }
+            }
+        }
+    }
+}
+```
+
+---
+
+## 已尝试过的键盘方案（均无效）
+
+1. **NSEvent.addLocalMonitorForEvents** - 在 MangaManager.init() 中注册
+2. **NSEvent.addLocalMonitorForEvents** - 在 AppDelegate.applicationDidFinishLaunching 中注册
+3. **NSViewRepresentable + NSView.keyDown** - 创建自定义 NSView 拦截键盘事件
+4. **SwiftUI .onKeyPress modifier** - 在视图上直接监听
+5. **NSApp.activate(ignoringOtherApps: true)** - 确保应用激活
+
+## 进度记忆问题分析
+
+- `closeManga()` 中调用 `saveMangaList()` 保存进度
+- `openManga()` 中读取 `manga.lastReadPage` 恢复进度
+- 逻辑看起来正确，但用户反馈每次打开都是第一页
